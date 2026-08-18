@@ -254,14 +254,100 @@ function countOccurrences(content: string, oldText: string): number {
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
-function getNotFoundError(path: string, editIndex: number, totalEdits: number): Error {
+const CLOSEST_MATCH_MAX_LINES = 20;
+const CLOSEST_MATCH_MIN_SCORE = 0.3;
+
+/**
+ * Cheap per-line similarity in [0, 1]: shared prefix plus shared suffix over
+ * the longer line's length. Catches the common "same line, one token drifted"
+ * case without a full edit-distance pass.
+ */
+function lineSimilarity(a: string, b: string): number {
+	if (a === b) {
+		return a.length > 0 ? 1 : 0;
+	}
+	const maxLength = Math.max(a.length, b.length);
+	if (maxLength === 0 || a.length === 0 || b.length === 0) {
+		return 0;
+	}
+	let prefix = 0;
+	const limit = Math.min(a.length, b.length);
+	while (prefix < limit && a[prefix] === b[prefix]) {
+		prefix++;
+	}
+	let suffix = 0;
+	while (suffix < limit - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+		suffix++;
+	}
+	return (prefix + suffix) / maxLength;
+}
+
+/**
+ * Find the region of content most similar to oldText and render it with line
+ * numbers, so the model can re-anchor a failed edit on the file's actual
+ * content instead of retrying blind. Compares trimmed lines in
+ * fuzzy-normalized space (same normalization as fuzzyFindText). Returns null
+ * when nothing crosses the similarity floor.
+ */
+function describeClosestMatch(content: string, oldText: string): string | null {
+	const contentLines = normalizeForFuzzyMatch(content).split("\n");
+	const oldLines = normalizeForFuzzyMatch(oldText).split("\n");
+	const windowSize = Math.min(oldLines.length, contentLines.length);
+	if (windowSize === 0 || contentLines.length === 0) {
+		return null;
+	}
+
+	const trimmedOld = oldLines.map((line) => line.trim());
+	const trimmedContent = contentLines.map((line) => line.trim());
+	const nonEmptyOldLines = trimmedOld.filter((line) => line.length > 0).length;
+	if (nonEmptyOldLines === 0) {
+		return null;
+	}
+
+	let bestScore = 0;
+	let bestStart = 0;
+	for (let start = 0; start + windowSize <= contentLines.length; start++) {
+		let similarity = 0;
+		for (let i = 0; i < windowSize; i++) {
+			if (trimmedOld[i].length > 0) {
+				similarity += lineSimilarity(trimmedContent[start + i], trimmedOld[i]);
+			}
+		}
+		const score = similarity / nonEmptyOldLines;
+		if (score > bestScore) {
+			bestScore = score;
+			bestStart = start;
+		}
+	}
+	if (bestScore < CLOSEST_MATCH_MIN_SCORE) {
+		return null;
+	}
+
+	const end = Math.min(bestStart + windowSize, bestStart + CLOSEST_MATCH_MAX_LINES);
+	const excerpt = contentLines
+		.slice(bestStart, end)
+		.map((line, i) => `  ${bestStart + i + 1} | ${line}`)
+		.join("\n");
+	const truncated = end < bestStart + windowSize ? "\n  …" : "";
+	return `Closest match at lines ${bestStart + 1}-${end}:\n${excerpt}${truncated}\nThe file differs from your oldText in this region. Re-read the file and base the edit on its current content.`;
+}
+
+function getNotFoundError(
+	path: string,
+	editIndex: number,
+	totalEdits: number,
+	content?: string,
+	oldText?: string,
+): Error {
+	const closest = content !== undefined && oldText !== undefined ? describeClosestMatch(content, oldText) : null;
+	const suffix = closest ? `\n\n${closest}` : "";
 	if (totalEdits === 1) {
 		return new Error(
-			`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`,
+			`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.${suffix}`,
 		);
 	}
 	return new Error(
-		`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`,
+		`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.${suffix}`,
 	);
 }
 
@@ -326,7 +412,7 @@ export function applyEditsToNormalizedContent(
 		const edit = normalizedEdits[i];
 		const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
 		if (!matchResult.found) {
-			throw getNotFoundError(path, i, normalizedEdits.length);
+			throw getNotFoundError(path, i, normalizedEdits.length, replacementBaseContent, edit.oldText);
 		}
 
 		const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
